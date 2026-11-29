@@ -1,4 +1,4 @@
-// Signal's page. Reads window.RADAR (written beside dashboard/ by main.ts) and draws everything
+
 // from it: the KPI strip, the lane ledger, an integrity strip whose every number is recomputed in
 // the browser, the out-of-sample tables, the board, and a detail view per protocol.
 // No network, no framework: every byte shown is in data.js.
@@ -16,19 +16,18 @@
 
   var compact = new Intl.NumberFormat('en-US', { notation: 'compact', maximumFractionDigits: 1 });
   var exact = new Intl.NumberFormat('en-US', { maximumFractionDigits: 0 });
-  var two = new Intl.NumberFormat('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 
   function money(n) { return n === null || n === undefined ? 'unreported' : '$' + compact.format(n); }
   function dollars(n) { return '$' + exact.format(Math.round(n)); }
   function pct(n) { return n === null || n === undefined ? 'unreported' : (n > 0 ? '+' : '') + n.toFixed(2) + '%'; }
-  function signed(n) { return (n > 0 ? '+' : n < 0 ? '-' : '') + '$' + exact.format(Math.abs(Math.round(n))); }
+  function signed(n) { return (n > 0 ? '+' : n < 0 ? '-' : '') + '$' + Math.abs(n).toFixed(2); }
   function esc(s) {
     return String(s === null || s === undefined ? '' : s).replace(/[&<>"']/g, function (c) {
       return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
     });
   }
 
-  var state = { key: 'rank', dir: 1, deposit: String(D.plan.deposit), drop: String(D.plan.drop) };
+  var state = { key: 'rank', dir: 1, deposit: String(D.plan.deposit), drop: String(D.plan.drop), view: 'board' };
 
   // ---- FNV-1a, the checksum the strip prints; recomputed here, never copied from the build ----
 
@@ -48,13 +47,39 @@
   function stamp() {
     var cells = [
       ['snapshot', D.as_of],
-      ['floor', money(D.floor_usd)],
       ['protocols', String(D.audit.total)],
-      ['watchlist', D.rows.filter(function (r) { return r.watchlist; }).length + ' / ' + D.rows.filter(function (r) { return r.watchlist; }).length],
+      ['watchlist', (D.watchlist ? D.watchlist.ranked_count + ' / ' + D.watchlist.expected_count : 'unreported')],
     ];
     $('stamp').innerHTML = cells.map(function (c) {
       return '<dt>' + esc(c[0]) + '</dt><dd>' + esc(c[1]) + '</dd>';
     }).join('');
+  }
+
+  // ---- five-second hero: every figure is read from the same data the board renders ----
+
+  function hero() {
+    var m = D.model;
+    var h = m.value_holdouts;
+    var total = D.rows.reduce(function (s, r) { return s + r.implied_value_usd; }, 0);
+    var watch = D.rows.filter(function (r) { return r.watchlist; }).length;
+    var expectedWatch = D.watchlist ? D.watchlist.expected_count : watch;
+    var best = D.rows.filter(function (r) { return verdictOf(r).verdict === 'FARM'; })
+      .sort(function (a, b) { return verdictOf(b).net_per_hour - verdictOf(a).net_per_hour; })[0];
+    $('hero-kicker').textContent = 'Signal · snapshot ' + D.as_of + ' · ' + D.audit.total + ' protocols, one lane each';
+    $('hero-formula').innerHTML = 'implied = curve(TVL) × growth × maturity × token_odds · growth from the 7-day rate, maturity 0.80 → 1.00 over 3 years, odds fitted on live records';
+    var stats = [
+      [String(D.rows.length), 'pre-token protocols ranked'],
+      [String(D.audit.trading), 'already trading, comparison only'],
+      [watch + ' / ' + expectedWatch, 'snapshot watchlist covered'],
+      [dollars(total), 'total implied value'],
+    ];
+    $('hero-stats').innerHTML = stats.map(function (s) {
+      return '<div><dt>' + esc(s[0]) + '</dt><dd>' + esc(s[1]) + '</dd></div>';
+    }).join('');
+    $('hero-blind').innerHTML = 'Blind tests: LOO <b>' + h.loo.toFixed(4) + '</b> · 5-fold <b>' + h.fiveFold.toFixed(4) + '</b> · time-split <b>' + h.timeSplit.median_miss.toFixed(4) + '</b> · Brier <b>' + m.odds_final_ten_fold.toFixed(4) + '</b> / <b>' + m.odds_final_walk_forward.toFixed(4) + '</b>';
+    $('hero-best').innerHTML = best
+      ? 'Best FARM net/hour: <b>' + esc(best.name) + '</b> · <b>' + signed(verdictOf(best).net_per_hour) + '/h</b>'
+      : 'No FARM row at the default deposit and drop share';
   }
 
   // ---- KPIs ----
@@ -66,39 +91,18 @@
     var kept = m.value_table.filter(function (t) { return t.kept; }).length + m.odds_table.filter(function (t) { return t.kept; }).length;
     var tried = m.value_table.length + m.odds_table.length;
     var watch = D.rows.filter(function (r) { return r.watchlist; }).length;
+    var expectedWatch = D.watchlist ? D.watchlist.expected_count : watch;
+    var watchText = watch + ' / ' + expectedWatch;
+    var watchLabel = watch === expectedWatch ? 'snapshot watchlist protocols ranked' : 'watchlist coverage gap: ' + (D.watchlist && D.watchlist.missing.length ? D.watchlist.missing.slice(0, 3).join(', ') : 'see integrity');
     var ratio = function (a, b) { return '×' + (Math.exp(a) / Math.exp(b)).toFixed(2); };
 
     var boxes = [
-      {
-        cls: 'good',
-        big: ratio(sizeRow ? sizeRow.walkForward : m.value_flat.walkForward, m.value_flat.walkForward) + ' <span class="vs">vs ' + ratio(m.value_flat.walkForward, 0) + ' flat</span>',
-        label: 'walk-forward value miss: size curve vs a flat multiple',
-      },
-      {
-        cls: 'good',
-        big: (m.bands.coverage25 * 100).toFixed(0) + '% · ' + (m.bands.coverage10 * 100).toFixed(0) + '%',
-        label: 'caps inside the printed P25-P75 and P10-P90 bands',
-      },
-      {
-        cls: 'good',
-        big: (oddsFinal ? oddsFinal.tenFold : m.odds_base.tenFold).toFixed(3) + ' <span class="vs">vs ' + m.odds_base.tenFold.toFixed(3) + '</span>',
-        label: 'token-odds Brier, ten-fold, against the base rate',
-      },
-      {
-        cls: 'good',
-        big: kept + ' <span class="vs">of ' + tried + '</span>',
-        label: 'terms that lowered the miss in every test',
-      },
-      {
-        cls: 'warn',
-        big: D.totals.farm + ' <span class="vs">of ' + D.rows.length + '</span>',
-        label: 'rows whose farm net is positive at $1,000 and 7%',
-      },
-      {
-        cls: 'good',
-        big: watch + ' / ' + D.rows.filter(function (r) { return r.watchlist; }).length,
-        label: 'watchlist protocols ranked',
-      },
+      { cls: 'good', big: ratio(sizeRow ? sizeRow.walkForward : m.value_flat.walkForward, m.value_flat.walkForward) + ' <span class="vs">vs ' + ratio(m.value_flat.walkForward, 0) + ' flat</span>', label: 'walk-forward value miss: size curve vs a flat multiple' },
+      { cls: 'good', big: (m.bands.coverage25 * 100).toFixed(0) + '% · ' + (m.bands.coverage10 * 100).toFixed(0) + '%', label: 'caps inside the printed P25-P75 and P10-P90 bands' },
+      { cls: 'good', big: (oddsFinal ? oddsFinal.tenFold : m.odds_base.tenFold).toFixed(3) + ' <span class="vs">vs ' + m.odds_base.tenFold.toFixed(3) + '</span>', label: 'token-odds Brier, ten-fold, against the base rate' },
+      { cls: 'good', big: kept + ' <span class="vs">of ' + tried + '</span>', label: 'terms that lowered the miss in every test' },
+      { cls: 'warn', big: D.totals.farm + ' <span class="vs">of ' + D.rows.length + '</span>', label: 'rows whose farm net is positive at $1,000 and 7%' },
+      { cls: 'good', big: watchText, label: watchLabel },
     ];
     $('kpis').innerHTML = boxes.map(function (b) {
       return '<div class="kpi ' + b.cls + '"><b>' + b.big + '</b><span>' + esc(b.label) + '</span></div>';
@@ -144,7 +148,7 @@
       { ok: sorted && ranks, label: 'order', value: ranks ? 'ranks 1-' + rows.length + (sorted ? ', values never rise' : ', VALUES RISE') : 'RANKS NOT 1..N' },
       { ok: Math.abs(total - D.totals.implied_usd) < 1, label: 'implied total equal', value: dollars(total) },
       { ok: true, label: 'checksum', value: checksum },
-      { ok: watch === D.rows.filter(function (r) { return r.watchlist; }).length && watch > 0, label: 'watchlist', value: watch + ' of ' + D.rows.filter(function (r) { return r.watchlist; }).length },
+      { ok: D.watchlist ? D.watchlist.missing.length === 0 && watch === D.watchlist.expected_count : watch > 0, label: 'watchlist', value: 'watchlist ' + watch + ' of ' + (D.watchlist ? D.watchlist.expected_count : watch) + ' from snapshot' + (D.watchlist && D.watchlist.missing.length ? ' — missing ' + D.watchlist.missing.slice(0, 3).join(', ') : '') },
       { ok: ledger === D.audit.total, label: 'ledger', value: ledger + ' of ' + D.audit.total },
       { ok: stepsOk, label: 'farm steps', value: stepsOk ? '3-12 steps, Cost: and Time: on each' : 'A STEP LACKS COST OR TIME' },
       { ok: true, label: 'listed_at known', value: D.completeness.listed_at_known + ' of ' + D.completeness.total },
@@ -229,6 +233,42 @@
     });
   }
 
+  function liveRows() {
+    var rows = D.live || [];
+    $('live-rows').innerHTML = rows.map(function (r) {
+      var growth = r.change_7d === null ? '<span class="band">unreported</span>' : '<span class="' + (r.change_7d >= 0 ? 'pos' : 'neg') + '">' + pct(r.change_7d) + '</span>';
+      return '<tr data-slug="' + esc(r.slug) + '">' +
+        '<td><span class="name">' + esc(r.name) + '<span class="slug">' + esc(r.slug) + '</span></span></td>' +
+        '<td>' + esc(r.category || 'unnamed') + '</td>' +
+        '<td class="num">' + money(r.tvl_usd) + '</td>' +
+        '<td class="num">' + growth + '</td>' +
+        '<td class="num value">' + (r.mcap_usd === null ? '<span class="band">unreported</span>' : money(r.mcap_usd)) + '</td>' +
+        '<td class="num">' + (r.symbol === null ? '<span class="band">unreported</span>' : esc(r.symbol)) + '</td>' +
+        '<td class="num">' + (r.gecko_id === null ? '<span class="band">unreported</span>' : esc(r.gecko_id)) + '</td>' +
+        '<td>' + (r.listed_at === null ? '<span class="band">unreported</span>' : esc(r.listed_at)) + '</td>' +
+        '</tr>';
+    }).join('');
+    var caps = rows.reduce(function (s, r) { return s + (r.mcap_usd || 0); }, 0);
+    var withSymbol = rows.filter(function (r) { return r.symbol !== null; }).length;
+    var withGecko = rows.filter(function (r) { return r.gecko_id !== null; }).length;
+    $('live-count').innerHTML = '<b>' + rows.length + '</b> already trading · ' + money(caps) + ' market cap · ' + withSymbol + ' symbols · ' + withGecko + ' Gecko ids · comparison only, not ranked';
+    $('live-tab-n').textContent = String(rows.length);
+  }
+
+  function setView(view) {
+    state.view = view === 'live' ? 'live' : 'board';
+    var live = state.view === 'live';
+    $('board-view').hidden = live;
+    $('live-view').hidden = !live;
+    $('board-tab').classList.toggle('active', !live);
+    $('live-tab').classList.toggle('active', live);
+    $('board-tab').setAttribute('aria-selected', String(!live));
+    $('live-tab').setAttribute('aria-selected', String(live));
+    $('board-title').textContent = live ? 'Pre-token board (hidden while comparing)' : 'The board';
+    $('live-title').textContent = live ? 'Already trading — comparison only' : 'Already trading (hidden while ranking)';
+    document.body.classList.toggle('live-view', live);
+  }
+
   function sortValue(r) {
     if (state.key === 'net') return verdictOf(r).net_usd;
     if (state.key === 'net_per_hour') return verdictOf(r).net_per_hour;
@@ -255,7 +295,7 @@
         '<td class="num">' + money(r.tvl_usd) + '</td>' +
         '<td class="num">' + growth + '</td>' +
         '<td class="num">' + age + '</td>' +
-        '<td class="num">' + (r.odds * 100).toFixed(0) + '%</td>' +
+        '<td class="num">' + (r.token_odds * 100).toFixed(0) + '%</td>' +
         '<td class="num">' + money(r.value_if_launch_usd) + '</td>' +
         '<td class="num value">' + money(r.implied_value_usd) + '<span class="band">' + money(r.band_low_usd) + ' – ' + money(r.band_high_usd) + '</span></td>' +
         '<td><span class="vpill ' + v.verdict + '">' + v.verdict + '</span></td>' +
@@ -289,15 +329,23 @@
       ['Chains listed', String(r.chain_count)],
       ['Category', r.category || 'unnamed'],
       ['Tier', r.tier],
-      ['Token odds', (r.odds * 100).toFixed(0) + '%'],
-      ['Odds, cohort at base', (r.odds_floor * 100).toFixed(0) + '%'],
+      ['Token odds', (r.token_odds * 100).toFixed(0) + '%'],
+      ['Cohort baseline (before fitted terms)', (r.odds_floor * 100).toFixed(0) + '%'],
+      ['Growth multiplier (2w / slope)', r.growth_multiplier.toFixed(4) + 'x'],
+      ['Maturity multiplier (age)', r.maturity_multiplier.toFixed(4) + 'x'],
       ['Cohort rate, n', (r.cohort_rate * 100).toFixed(0) + '%, n=' + r.cohort_n],
+      ['Market cap', money(r.mcap_usd)],
+      ['Symbol', r.symbol === null ? 'unreported' : r.symbol],
+      ['Gecko id', r.gecko_id === null ? 'unreported' : r.gecko_id],
     ];
     var arith = [
-      ['ln TVL', Math.log(r.tvl_usd).toFixed(4)],
-      ['value if it launches', dollars(r.value_if_launch_usd)],
-      ['× token odds', r.odds.toFixed(4)],
+      ['curve(TVL)', dollars(r.curve_value_usd)],
+      ['× growth', r.growth_multiplier.toFixed(4) + 'x'],
+      ['× maturity', r.maturity_multiplier.toFixed(4) + 'x'],
+      ['= value if it launches', dollars(r.value_if_launch_usd)],
+      ['× token odds', r.token_odds.toFixed(4)],
       ['= implied value', dollars(r.implied_value_usd)],
+      ['cohort baseline × fitted adjustment', (r.odds_floor * 100).toFixed(0) + '% × ' + (r.token_odds - r.odds_floor >= 0 ? '+' : '') + ((r.token_odds - r.odds_floor) * 100).toFixed(1) + ' pp = ' + (r.token_odds * 100).toFixed(0) + '% (Δ ' + ((r.token_odds - r.odds_floor) * 100).toFixed(1) + ' pp)'],
       ['band P25-P75', money(r.band_low_usd) + ' – ' + money(r.band_high_usd)],
       ['band P10-P90', money(r.band_p10_usd) + ' – ' + money(r.band_p90_usd)],
       ['slice at ' + dollars(Number(state.deposit)) + ' / ' + (Number(state.drop) * 100).toFixed(1) + '%', signed(v.slice_usd)],
@@ -316,7 +364,8 @@
       '<p class="bigband">P25-P75 ' + money(r.band_low_usd) + ' – ' + money(r.band_high_usd) + ' · P10-P90 ' + money(r.band_p10_usd) + ' – ' + money(r.band_p90_usd) + '</p>' +
       '<div class="facts">' + facts.map(function (f) { return '<div><span>' + esc(f[0]) + '</span><b>' + esc(f[1]) + '</b></div>'; }).join('') + '</div>' +
       '<div class="arithmetic">' + arith.map(function (a) { return '<div><span>' + esc(a[0]) + '</span><b>' + esc(a[1]) + '</b></div>'; }).join('') + '</div>' +
-      '<div class="verdictbox"><span class="vpill ' + v.verdict + '">' + v.verdict + '</span><small>net of gas, spread and forgone cash at ' + dollars(Number(state.deposit)) + ' and a ' + (Number(state.drop) * 100).toFixed(1) + '% drop share. A planning aid, not a promise.</small></div>' +
+      '<div class="verdictbox"><span class="vpill ' + v.verdict + '">' + v.verdict + '</span><small>net of gas, spread and forgone cash at ' + dollars(Number(state.deposit)) + ' and a ' + (Number(state.drop) * 100).toFixed(1) + '% drop share. A planning aid, not a promise.' +
+      (v.verdict === 'MARGINAL' ? ' MARGINAL means workable only with conditions: net ' + signed(v.net_usd) + ' is still below zero after gas and spread, while the slice covers those two costs; the forgone-cash charge keeps it from FARM.' : '') + '</small></div>' +
       '</div><div class="detail-col">' +
       '<h3>Farm plan: steps, cost and time</h3>' +
       '<ol class="steps">' + r.farm_steps.map(function (s) { return '<li>' + esc(s) + '</li>'; }).join('') + '</ol>' +
@@ -337,13 +386,15 @@
     $('note-band').innerHTML = 'Implied value = value if it launches × odds, rounded to the dollar. The band is the spread of what actually happened to rows the model had not seen: ' +
       '<b>×' + m.bands.p25.toFixed(2) + ' to ×' + m.bands.p75.toFixed(2) + '</b> at P25-P75, and the footnote band ×' + m.bands.p10.toFixed(2) + ' to ×' + m.bands.p90.toFixed(2) + ' at P10-P90.';
     $('note-farm').innerHTML = 'net = drop share × implied value × (deposit / TVL) − gas − spread − forgone cash. Gas is $12.50 a transaction on Ethereum and $1.60 elsewhere, times 3 + hold/7; spread 0.30% of the deposit; ' +
-      'forgone cash at 4% a year. FARM when net is positive, MARGINAL when it covers gas and spread, SKIP otherwise. The drop share is an assumption written on the page.';
+      'forgone cash at 4% a year. FARM when net is positive, MARGINAL when it covers gas and spread but net is still negative after forgone cash, SKIP otherwise. MARGINAL is workable only with conditions, not a promise of profit; the drop share is an assumption written on the page.';
     $('footer-left').innerHTML = 'Signal · snapshot ' + esc(D.as_of) + ' · ' + esc(D.source.replace(/^DefiLlama\s*/, 'DefiLlama ')) ;
   }
 
   // ---- wiring ----
 
   function wire() {
+    $('board-tab').addEventListener('click', function () { setView('board'); });
+    $('live-tab').addEventListener('click', function () { setView('live'); });
     ['q', 'category', 'tier', 'verdict', 'watch'].forEach(function (id) {
       $(id).addEventListener('input', render);
       $(id).addEventListener('change', render);
@@ -387,8 +438,8 @@
   // The three screenshots use it, and so can a reader who wants to point at one protocol.
   function fromHash() {
     var hash = location.hash.replace(/^#/, '');
-    // #focus=board drops the evidence grid, so a 1440x900 cover shows the ranking table itself.
     if (/(?:^|&)focus=board(?:&|$)/.test(hash)) document.body.classList.add('focus-board');
+    if (/(?:^|&)live(?:&|$)/.test(hash)) { setView('live'); $('board-title').textContent = 'The board'; }
     if (!hash) return;
     hash.split('&').forEach(function (pair) {
       var at = pair.indexOf('=');
@@ -407,7 +458,10 @@
     if (open) setTimeout(function () { detail(decodeURIComponent(open[1])); }, 30);
   }
 
+  $('board-tab-n').textContent = String(D.rows.length);
+  liveRows();
   stamp();
+  hero();
   kpis();
   accounting();
   integrity();

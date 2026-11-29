@@ -19,6 +19,19 @@
 </header>
 
 <main>
+  <section class="hero" id="hero" aria-label="Five-second summary">
+    <div class="hero-lead">
+      <p class="hero-kicker" id="hero-kicker"></p>
+      <h2 id="hero-headline">A snapshot-backed board for pre-token value, with live tokens kept separate.</h2>
+      <p class="hero-formula" id="hero-formula"></p>
+    </div>
+    <dl class="hero-stats" id="hero-stats"></dl>
+    <div class="hero-proof">
+      <p class="hero-blind" id="hero-blind"></p>
+      <p class="hero-best" id="hero-best"></p>
+    </div>
+  </section>
+
   <section class="kpis" id="kpis" aria-label="Headline measures"></section>
 
   <section class="ledger" aria-label="Protocol accounting">
@@ -89,6 +102,12 @@
     <button id="reset" type="button">Reset</button>
   </section>
 
+  <div class="viewtabs" role="tablist" aria-label="Protocol views">
+    <button id="board-tab" class="viewtab active" type="button" role="tab" aria-selected="true" aria-controls="board-view">Pre-token board <span id="board-tab-n"></span></button>
+    <button id="live-tab" class="viewtab" type="button" role="tab" aria-selected="false" aria-controls="live-view">Already trading <span id="live-tab-n"></span></button>
+  </div>
+
+  <div id="board-view" class="viewpanel" role="tabpanel" aria-labelledby="board-tab">
   <div class="resultline">
     <h2 id="board-title">The board</h2>
     <p id="count" aria-live="polite"></p>
@@ -113,6 +132,32 @@
       <tbody id="rows"></tbody>
     </table>
     <p class="empty" id="empty" hidden>No protocol matches these filters.</p>
+  </div>
+  </div>
+
+  <div id="live-view" class="viewpanel" role="tabpanel" aria-labelledby="live-tab" hidden>
+    <div class="resultline">
+      <h2 id="live-title">Already trading — comparison only</h2>
+      <p id="live-count" aria-live="polite"></p>
+    </div>
+    <div class="tablewrap">
+      <table id="live-table">
+        <thead>
+          <tr>
+            <th>Protocol</th>
+            <th>Category</th>
+            <th>TVL</th>
+            <th>7d</th>
+            <th>Market cap (mcap_usd)</th>
+            <th>Symbol (symbol)</th>
+            <th>Gecko id (gecko_id)</th>
+            <th>Listed</th>
+          </tr>
+        </thead>
+        <tbody id="live-rows"></tbody>
+      </table>
+      <p class="empty">Every live-token row is a comparator; none is ranked against the pre-token board.</p>
+    </div>
   </div>
 
   <section class="notes" aria-label="Method in brief">

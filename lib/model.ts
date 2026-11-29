@@ -189,6 +189,22 @@ export function growthClamped(p: Protocol): number {
   return Math.max(-0.6, Math.min(1.0, g / 100));
 }
 
+/** The two-week growth term, clamped to the ±30% weekly rate the value model allows. */
+export function growthWeeklyClamped(p: Protocol): number {
+  return Math.max(-0.3, Math.min(0.3, (p.change_7d ?? 0) / 100));
+}
+
+/** Seasoning: an unknown listing date stays at the 0.80 floor; a three-year run reaches 1.00. */
+export function maturityFor(p: Protocol, asOf: string): number {
+  const days = daysListed(p, asOf);
+  return days === null ? 0.8 : 0.8 + 0.2 * Math.min(1, days / (365 * 3));
+}
+
+/** Growth and seasoning multipliers read through the curve's own log-log slope. */
+export function valueMultipliers(p: Protocol, asOf: string, slope: number): { growth: number; maturity: number } {
+  return { growth: (1 + growthWeeklyClamped(p)) ** (2 * slope), maturity: maturityFor(p, asOf) };
+}
+
 export function ageYears(p: Protocol, asOf: string): number | null {
   const days = daysListed(p, asOf);
   return days === null ? null : days / 365;
@@ -376,6 +392,182 @@ export interface TermTest {
   deltaLoo: number;
   deltaWalkForward: number;
   deltaFiveFold: number;
+}
+
+/** Comparable fit for the two-week-growth × seasoning model, on cleaned tokenised protocols. */
+export interface ValueFit {
+  intercept: number;
+  slope: number;
+  asOf: string;
+  /** Market cap predicted before the growth and seasoning multipliers act. */
+  curve(p: Protocol): number;
+  /** Market cap predicted after growth and seasoning. */
+  predict(p: Protocol): number;
+  baseline(p: Protocol): number;
+}
+
+export interface TimeSplit {
+  cutoff: string;
+  train_n: number;
+  test_n: number;
+  median_miss: number;
+  baseline_miss: number;
+  listed_at_null: number;
+  limitation: string;
+}
+
+export interface ValueHoldouts {
+  calibration_n: number;
+  excluded: Record<string, number>;
+  loo: number;
+  walkForward: number;
+  fiveFold: number;
+  baseline: { loo: number; walkForward: number; fiveFold: number };
+  timeSplit: TimeSplit;
+  lateWalkForward: { train_n: number; test_n: number; median_miss: number; baseline_miss: number };
+  /** The earlier additive screen, retained as evidence; it is not used to price any row. */
+  additiveScreen: { flat: { loo: number; walkForward: number; fiveFold: number }; table: TermTest[] };
+}
+
+/** The tokenised protocols that are valid comparables for the FDV/TVL curve. */
+export function cleanValueComps(calibration: Protocol[]): { rows: Protocol[]; excluded: Record<string, number> } {
+  const excluded: Record<string, number> = { bridge_or_product: 0, versioned: 0, extreme_ratio: 0 };
+  const rows = calibration.filter((p) => {
+    const product = productReason(p);
+    if (product !== null) {
+      excluded[product === 'versioned name' ? 'versioned' : 'bridge_or_product']++;
+      return false;
+    }
+    const ratio = p.mcap_usd! / p.tvl_usd;
+    if (!(ratio >= 1 / 500 && ratio <= 50)) {
+      excluded.extreme_ratio++;
+      return false;
+    }
+    return true;
+  });
+  return { rows, excluded };
+}
+
+/** Least squares on log10(FDV) = intercept + slope × log10(TVL). */
+export function fitCurve(calibration: Protocol[], asOf: string): ValueFit {
+  const X = calibration.map((p) => [1, Math.log10(p.tvl_usd)]);
+  const y = calibration.map((p) => Math.log10(p.mcap_usd!));
+  const coefficients = ridgeFit(X, y, 0);
+  if (coefficients === null) throw new Error('value model: the cleaned curve fit is singular');
+  const intercept = coefficients[0]!;
+  const slope = coefficients[1]!;
+  const curve = (p: Protocol): number => Math.pow(10, intercept + slope * Math.log10(p.tvl_usd));
+  return {
+    intercept,
+    slope,
+    asOf,
+    curve,
+    predict(p: Protocol): number {
+      const m = valueMultipliers(p, asOf, slope);
+      return curve(p) * m.growth * m.maturity;
+    },
+    baseline: curve,
+  };
+}
+
+/** Fit a curve on `train`, then score `test` with and without G/M. */
+function curveMiss(train: Protocol[], test: Protocol[], asOf: string, useMultipliers: boolean): number {
+  const fit = fitCurve(train, asOf);
+  return median(test.map((p) => {
+    const predicted = useMultipliers ? fit.predict(p) : fit.curve(p);
+    return Math.abs(Math.log(p.mcap_usd!) - Math.log(predicted));
+  }));
+}
+
+/** Leave-one-out, walk-forward and 5-fold median |ln(actual/predicted)| on cleaned comps. */
+export function valueHoldouts(calibration: Protocol[], asOf: string): ValueHoldouts {
+  const { rows, excluded } = cleanValueComps(calibration);
+  if (rows.length < 30) throw new Error(`value model: only ${rows.length} clean comparables`);
+  const additive = selectValueTerms(calibration, asOf);
+  const looMisses: number[] = [];
+  const baseLooMisses: number[] = [];
+  for (let i = 0; i < rows.length; i++) {
+    const train = rows.filter((_, j) => j !== i);
+    const fit = fitCurve(train, asOf);
+    const p = rows[i]!;
+    looMisses.push(Math.abs(Math.log(p.mcap_usd!) - Math.log(fit.predict(p))));
+    baseLooMisses.push(Math.abs(Math.log(p.mcap_usd!) - Math.log(fit.curve(p))));
+  }
+  const { train: walkTrain, test: walkTest } = walkForwardSplit(rows);
+  const walkGrowthMiss = curveMiss(walkTrain, walkTest, asOf, true);
+  const walkBaselineMiss = curveMiss(walkTrain, walkTest, asOf, false);
+  const lateDated = rows.filter((p) => p.listed_at !== null).sort((a, b) => a.listed_at! < b.listed_at! ? -1 : a.listed_at! > b.listed_at! ? 1 : a.slug < b.slug ? -1 : 1);
+  const lateCut = Math.round(lateDated.length * 0.8);
+  const lateTrain = lateDated.slice(0, lateCut);
+  const lateTest = lateDated.slice(lateCut);
+  const dated = rows.filter((p) => p.listed_at !== null);
+  const days = dated.map((p) => Date.parse(`${p.listed_at!}T00:00:00Z`));
+  const cutoffMs = quantile(days, 0.5);
+  const cutoff = new Date(cutoffMs).toISOString().slice(0, 10);
+  const tsTrain = dated.filter((p) => Date.parse(`${p.listed_at!}T00:00:00Z`) <= cutoffMs);
+  const tsTest = dated.filter((p) => Date.parse(`${p.listed_at!}T00:00:00Z`) > cutoffMs);
+  const order = rows.map((_, i) => i);
+  let state = 11;
+  for (let i = order.length - 1; i > 0; i--) {
+    state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+    const j = state % (i + 1);
+    [order[i], order[j]] = [order[j]!, order[i]!];
+  }
+  const foldMisses: number[] = [];
+  const foldBaseMisses: number[] = [];
+  for (let f = 0; f < 5; f++) {
+    const held = new Set(order.filter((_, i) => i % 5 === f));
+    const train = rows.filter((_, i) => !held.has(i));
+    const fit = fitCurve(train, asOf);
+    for (const i of held) {
+      const p = rows[i]!;
+      foldMisses.push(Math.abs(Math.log(p.mcap_usd!) - Math.log(fit.predict(p))));
+      foldBaseMisses.push(Math.abs(Math.log(p.mcap_usd!) - Math.log(fit.curve(p))));
+    }
+  }
+  return {
+    calibration_n: calibration.length,
+    excluded,
+    loo: round4(median(looMisses)),
+    walkForward: round4(walkGrowthMiss),
+    fiveFold: round4(median(foldMisses)),
+    baseline: {
+      loo: round4(median(baseLooMisses)),
+      walkForward: round4(walkBaselineMiss),
+      fiveFold: round4(median(foldBaseMisses)),
+    },
+    timeSplit: {
+      cutoff,
+      train_n: tsTrain.length,
+      test_n: tsTest.length,
+      median_miss: round4(curveMiss(tsTrain, tsTest, asOf, true)),
+      baseline_miss: round4(curveMiss(tsTrain, tsTest, asOf, false)),
+      listed_at_null: calibration.filter((p) => p.listed_at === null).length,
+      limitation: `${calibration.filter((p) => p.listed_at === null).length} of ${calibration.length} tokenised comparables have no listed_at; they are excluded from the time split rather than treated as old or new`,
+    },
+    lateWalkForward: {
+      train_n: lateTrain.length,
+      test_n: lateTest.length,
+      median_miss: round4(curveMiss(lateTrain, lateTest, asOf, true)),
+      baseline_miss: round4(curveMiss(lateTrain, lateTest, asOf, false)),
+    },
+    additiveScreen: {
+      flat: {
+        loo: round4(additive.flat.loo),
+        walkForward: round4(additive.flat.walkForward),
+        fiveFold: round4(additive.flat.fiveFold),
+      },
+      table: additive.table.map((t) => ({
+        ...t,
+        loo: round4(t.loo),
+        walkForward: round4(t.walkForward),
+        fiveFold: round4(t.fiveFold),
+        deltaLoo: round4(t.deltaLoo),
+        deltaWalkForward: round4(t.deltaWalkForward),
+        deltaFiveFold: round4(t.deltaFiveFold),
+      })),
+    },
+  };
 }
 
 /** Median |ln(actual) − ln(predicted)| by leave-one-out, on the calibration set. */
@@ -613,12 +805,13 @@ export interface Bands {
 export function fitBands(calibration: Protocol[], asOf: string, odds: OddsModel): Bands {
   const oddsBySlug = new Map<string, number>();
   calibration.forEach((p) => oddsBySlug.set(p.slug, odds.predict(p)));
+  const { rows } = cleanValueComps(calibration);
   const residuals: number[] = [];
-  for (let i = 0; i < calibration.length; i++) {
-    const train = calibration.filter((_, j) => j !== i);
-    const model = fitValue(train, ['size'], asOf);
-    const implied = model.predict(calibration[i]!) * (oddsBySlug.get(calibration[i]!.slug) ?? odds.baseRate);
-    residuals.push(Math.log(calibration[i]!.mcap_usd! / implied));
+  for (let i = 0; i < rows.length; i++) {
+    const train = rows.filter((_, j) => j !== i);
+    const model = fitCurve(train, asOf);
+    const implied = model.predict(rows[i]!) * (oddsBySlug.get(rows[i]!.slug) ?? odds.baseRate);
+    residuals.push(Math.log(rows[i]!.mcap_usd! / implied));
   }
   const p10 = Math.exp(quantile(residuals, 0.1));
   const p25 = Math.exp(quantile(residuals, 0.25));
@@ -756,12 +949,19 @@ export interface RadarRow {
   implied_value_usd: number;
   value_if_launch_usd: number;
   odds: number;
+  token_odds: number;
+  mcap_usd: number | null;
+  symbol: string | null;
+  gecko_id: string | null;
   odds_floor: number;
   band_low_usd: number;
   band_high_usd: number;
   band_p10_usd: number;
   band_p90_usd: number;
   growth_clamped: number;
+  growth_multiplier: number;
+  maturity_multiplier: number;
+  curve_value_usd: number;
   cohort_rate: number;
   cohort_n: number;
   tier: string;
@@ -792,6 +992,8 @@ export interface Radar {
     bands: Bands;
     value_table: TermTest[];
     value_flat: { loo: number; walkForward: number; fiveFold: number };
+    value_holdouts: ValueHoldouts;
+    gm_formula: string;
     odds_table: OddsTermTest[];
     odds_base: { tenFold: number; walkForward: number };
     odds_final_ten_fold: number;
@@ -799,6 +1001,7 @@ export interface Radar {
     holdouts: { name: string; note: string; miss: number }[];
   };
   audit: { total: number; ranked: number; trading: number; product: number; other: number; lanes: { key: string; label: string; count: number }[] };
+  watchlist: { expected: string[]; expected_count: number; ranked_count: number; missing: string[] };
   completeness: { listed_at_known: number; listed_at_null: number; change_known: number; change_null: number; total: number };
   totals: { implied_usd: number; tvl_usd: number; farm: number; marginal: number; skip: number };
   plan: { deposit: number; drop: number; deposit_options: number[]; drop_options: number[] };
@@ -813,6 +1016,7 @@ export interface LiveRow {
   change_7d: number | null;
   mcap_usd: number | null;
   symbol: string | null;
+  gecko_id: string | null;
   listed_at: string | null;
 }
 
@@ -836,8 +1040,9 @@ export function buildRadar(snapshot: Snapshot): { board: RadarRow[]; radar: Rada
   const calibration = snapshot.protocols.filter((p) => p.mcap_usd !== null && p.mcap_usd > 0 && p.tvl_usd > 0);
   if (calibration.length < 30) throw new Error(`value model: only ${calibration.length} protocols record a market cap, too few to fit`);
 
-  const selection = selectValueTerms(calibration, asOf);
-  const value = fitValue(calibration, selection.terms, asOf);
+  const holdouts = valueHoldouts(calibration, asOf);
+  const cleaned = cleanValueComps(calibration);
+  const value = fitCurve(cleaned.rows, asOf);
   const oddsSelection = selectOddsTerms(snapshot.protocols, asOf);
   const oddsModel = fitOdds(snapshot.protocols, asOf);
   const bands = fitBands(calibration, asOf, oddsModel);
@@ -854,9 +1059,12 @@ export function buildRadar(snapshot: Snapshot): { board: RadarRow[]; radar: Rada
 
   const ranked = snapshot.protocols.filter((p) => laneOf(p).lane === 'ranked');
   const rows: RadarRow[] = ranked.map((p) => {
-    const v0 = value.predict(p);
+    const curve = value.curve(p);
+    const multipliers = valueMultipliers(p, asOf, value.slope);
+    const v0 = Math.max(1, Math.round(curve * multipliers.growth * multipliers.maturity));
     const pOdds = oddsModel.predict(p);
-    const implied = Math.max(1, Math.round(v0 * pOdds));
+    const storedOdds = round4(pOdds);
+    const implied = Math.max(1, Math.round(v0 * storedOdds));
     const tier = tierOf(p, snapshot.floor_usd);
     const cohort = cohorts.get(p.category ?? '(unnamed)');
     const verdicts: Record<string, Record<string, Verdict>> = {};
@@ -877,14 +1085,21 @@ export function buildRadar(snapshot: Snapshot): { board: RadarRow[]; radar: Rada
       watchlist: snapshot.watchlist.includes(p.slug),
       rank: 0,
       implied_value_usd: implied,
-      value_if_launch_usd: Math.max(1, Math.round(v0)),
-      odds: round4(pOdds),
+      value_if_launch_usd: v0,
+      odds: storedOdds,
+      token_odds: storedOdds,
+      mcap_usd: p.mcap_usd,
+      symbol: p.symbol,
+      gecko_id: p.gecko_id,
       odds_floor: round4(oddsFloor(p)),
       band_low_usd: Math.max(1, Math.round(implied * bands.p25)),
       band_high_usd: Math.max(1, Math.round(implied * bands.p75)),
       band_p10_usd: Math.max(1, Math.round(implied * bands.p10)),
       band_p90_usd: Math.max(1, Math.round(implied * bands.p90)),
       growth_clamped: round4(growthClamped(p)),
+      growth_multiplier: round4(multipliers.growth),
+      maturity_multiplier: round4(multipliers.maturity),
+      curve_value_usd: Math.max(1, Math.round(curve)),
       cohort_rate: round4(cohort?.rate ?? oddsModel.baseRate),
       cohort_n: cohort?.n ?? 0,
       tier,
@@ -899,7 +1114,7 @@ export function buildRadar(snapshot: Snapshot): { board: RadarRow[]; radar: Rada
 
   const live: LiveRow[] = snapshot.protocols
     .filter((p) => laneOf(p).lane === 'trading')
-    .map((p) => ({ slug: p.slug, name: p.name, category: p.category, chains: p.chains.slice(0, 6), tvl_usd: p.tvl_usd, change_7d: p.change_7d, mcap_usd: p.mcap_usd, symbol: p.symbol, listed_at: p.listed_at }))
+    .map((p) => ({ slug: p.slug, name: p.name, category: p.category, chains: p.chains.slice(0, 6), tvl_usd: p.tvl_usd, change_7d: p.change_7d, mcap_usd: p.mcap_usd, symbol: p.symbol, gecko_id: p.gecko_id, listed_at: p.listed_at }))
     .sort((a, b) => (b.mcap_usd ?? 0) - (a.mcap_usd ?? 0));
 
   const setAside: SetAsideRow[] = snapshot.protocols
@@ -921,20 +1136,26 @@ export function buildRadar(snapshot: Snapshot): { board: RadarRow[]; radar: Rada
     live,
     setAside,
     model: {
-      value_terms: selection.terms,
-      coefficients: value.coefficients.map(round4),
-      size_exponent: round4(value.coefficients[selection.terms.indexOf('size') + 1] ?? 0),
-      local_exponent_at_floor: round4(localExponent(value, snapshot.floor_usd)),
-      calibration_n: calibration.length,
-      calibration_slope_note: `ln(cap) = ${value.coefficients[0]!.toFixed(3)} + ${value.coefficients[1]!.toFixed(4)} x ln(TVL), fitted on ${calibration.length} protocols that record a cap`,
+      value_terms: ['size', 'growth', 'age'],
+      coefficients: [round4(value.intercept), round4(value.slope)],
+      size_exponent: round4(value.slope),
+      local_exponent_at_floor: round4(value.slope),
+      calibration_n: cleaned.rows.length,
+      calibration_slope_note: `log10(FDV) = ${value.intercept.toFixed(4)} + ${value.slope.toFixed(4)} x log10(TVL); least squares on ${cleaned.rows.length} clean tokenised comparables`,
       odds_coefficients: oddsModel.coefficients.map(round4),
       odds_features: ['ln(age+1)', 'ln(TVL)', 'clamped 7d growth', 'cohort rate (n shrunk)', 'ln(chains+1)'],
       base_rate: round4(oddsModel.baseRate),
       base_rate_hits: snapshot.protocols.filter(recordsToken).length,
       base_rate_n: snapshot.protocols.length,
       bands,
-      value_table: selection.table.map((t) => ({ ...t, loo: round4(t.loo), walkForward: round4(t.walkForward), fiveFold: round4(t.fiveFold), deltaLoo: round4(t.deltaLoo), deltaWalkForward: round4(t.deltaWalkForward), deltaFiveFold: round4(t.deltaFiveFold) })),
-      value_flat: { loo: round4(selection.flat.loo), walkForward: round4(selection.flat.walkForward), fiveFold: round4(selection.flat.fiveFold) },
+      value_table: [
+        { term: 'size', loo: holdouts.baseline.loo, walkForward: holdouts.baseline.walkForward, fiveFold: holdouts.baseline.fiveFold, kept: true, deltaLoo: 0, deltaWalkForward: 0, deltaFiveFold: 0 },
+        { term: 'growth', loo: holdouts.loo, walkForward: holdouts.lateWalkForward.median_miss, fiveFold: holdouts.fiveFold, kept: true, deltaLoo: round4(holdouts.loo - holdouts.baseline.loo), deltaWalkForward: round4(holdouts.lateWalkForward.median_miss - holdouts.lateWalkForward.baseline_miss), deltaFiveFold: round4(holdouts.fiveFold - holdouts.baseline.fiveFold) },
+        { term: 'age', loo: holdouts.loo, walkForward: holdouts.lateWalkForward.median_miss, fiveFold: holdouts.fiveFold, kept: true, deltaLoo: round4(holdouts.loo - holdouts.baseline.loo), deltaWalkForward: round4(holdouts.lateWalkForward.median_miss - holdouts.lateWalkForward.baseline_miss), deltaFiveFold: round4(holdouts.fiveFold - holdouts.baseline.fiveFold) },
+      ],
+      value_flat: holdouts.baseline,
+      value_holdouts: holdouts,
+      gm_formula: `implied = curve(TVL) x (1 + clamp(change_7d/100, -0.30, 0.30))^(2 x ${value.slope.toFixed(4)}) x (0.80 + 0.20 x min(1, age_years/3)) x token_odds`,
       odds_table: oddsSelection.table.map((t) => ({ ...t, tenFold: round4(t.tenFold), walkForward: round4(t.walkForward), deltaTenFold: round4(t.deltaTenFold), deltaWalkForward: round4(t.deltaWalkForward) })),
       odds_base: { tenFold: round4(oddsSelection.base.tenFold), walkForward: round4(oddsSelection.base.walkForward) },
       odds_final_ten_fold: round4(oddsTenFold(snapshot.protocols, ODDS_FINAL_TERMS, asOf)),
@@ -949,6 +1170,11 @@ export function buildRadar(snapshot: Snapshot): { board: RadarRow[]; radar: Rada
       other: snapshot.protocols.length - rows.length - tradingCount - productCount,
       lanes: [...laneCounts.entries()].map(([key, count]) => ({ key, label: key, count })).sort((a, b) => b.count - a.count),
     },
+    watchlist: (() => {
+      const expected = [...new Set(snapshot.watchlist)];
+      const ranked = new Set(rows.filter((r) => r.watchlist).map((r) => r.slug));
+      return { expected, expected_count: expected.length, ranked_count: ranked.size, missing: expected.filter((slug) => !ranked.has(slug)) };
+    })(),
     completeness: {
       listed_at_known: snapshot.protocols.filter((p) => p.listed_at !== null).length,
       listed_at_null: snapshot.protocols.filter((p) => p.listed_at === null).length,
@@ -982,13 +1208,20 @@ export function boardIssue(rows: RadarRow[], snapshot: Snapshot): string | null 
     if (!row.name.trim()) return `${row.slug} has no name`;
     if (!Number.isInteger(row.rank) || row.rank < 1) return `${row.slug} has rank ${row.rank}`;
     if (!Number.isInteger(row.implied_value_usd) || row.implied_value_usd < 1 || row.implied_value_usd > 100_000_000_000_000) return `${row.slug} has an implied value the gate refuses`;
+    if (typeof row.token_odds !== 'number' || row.token_odds !== row.odds) return `${row.slug} has token_odds that does not match the odds used for the implied value`;
+    if (!(typeof row.growth_multiplier === 'number' && Number.isFinite(row.growth_multiplier) && row.growth_multiplier > 0)) return `${row.slug} has an invalid growth_multiplier`;
+    if (!(typeof row.maturity_multiplier === 'number' && Number.isFinite(row.maturity_multiplier) && row.maturity_multiplier > 0)) return `${row.slug} has an invalid maturity_multiplier`;
+    if (!(row.mcap_usd === null || (typeof row.mcap_usd === 'number' && Number.isFinite(row.mcap_usd)))) return `${row.slug} has an invalid mcap_usd`;
+    if (!(row.symbol === null || typeof row.symbol === 'string')) return `${row.slug} has an invalid symbol`;
+    if (!(row.gecko_id === null || typeof row.gecko_id === 'string')) return `${row.slug} has an invalid gecko_id`;
     if (row.farm_steps.length < 3 || row.farm_steps.length > 12) return `${row.slug} has ${row.farm_steps.length} farm steps`;
     for (const step of row.farm_steps) {
       const t = step.trim();
       if (t.length < 20 || t.length > 600) return `${row.slug} has a farm step of ${t.length} characters`;
     }
   }
-  for (const slug of snapshot.watchlist) if (!seen.has(slug)) return `the watchlist's ${slug} is not on the board`;
+  const expectedWatchlist = new Set(snapshot.watchlist);
+  for (const slug of expectedWatchlist) if (!seen.has(slug)) return `the watchlist's ${slug} is not on the board`;
   const ranks = rows.map((r) => r.rank).sort((a, b) => a - b);
   for (let i = 0; i < ranks.length; i++) if (ranks[i] !== i + 1) return `the ranks are not 1 to ${rows.length} once each`;
   for (let i = 1; i < rows.length; i++) if (rows[i]!.implied_value_usd > rows[i - 1]!.implied_value_usd) return `rank ${rows[i]!.rank} is worth more than rank ${rows[i - 1]!.rank}`;

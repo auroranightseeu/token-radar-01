@@ -22,8 +22,8 @@ if (!existsSync(chrome)) {
 const page = `file://${join(repo, 'out/dashboard/index.html')}`;
 const views = [
   { file: '1-board.png', hash: '#focus=board' },
-  { file: '2-detail.png', hash: `#open=${encodeURIComponent(process.argv[2] ?? 'steakhouse-financial')}` },
-  { file: '3-filtered.png', hash: '#verdict=FARM&sort=net_per_hour' },
+  { file: '2-detail.png', hash: `#open=${encodeURIComponent(process.argv[2] ?? 'figure-markets-prime')}` },
+  { file: '3-filtered.png', hash: '#verdict=FARM&sort=net_per_hour&focus=board' },
 ];
 
 mkdirSync(join(repo, 'screenshots'), { recursive: true });
