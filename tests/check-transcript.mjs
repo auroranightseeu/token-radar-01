@@ -3,7 +3,7 @@ import { join } from 'node:path';
 
 const kit = process.argv[2] ?? process.env.MAKEFUN_KIT ?? '/home/hatch/workspace/make-fun/kit/token-radar-01-kit';
 const repo = new URL('..', import.meta.url).pathname;
-const transcripts = process.env.MAKEFUN_TRANSCRIPTS_DIR;
+const transcripts = process.argv[3] ?? process.env.MAKEFUN_TRANSCRIPTS_DIR;
 const args = ['check', '--kit', kit, '--repo', repo, '--worktree'];
 if (transcripts) args.push('--transcripts', transcripts);
 try {
