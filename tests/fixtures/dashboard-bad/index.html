@@ -1,0 +1,151 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Signal: token launch radar</title>
+<link rel="stylesheet" href="https://cdn.example/app.css">
+</head>
+<body>
+<header class="masthead">
+  <div class="brand">
+    <span class="mark" aria-hidden="true">◎</span>
+    <div>
+      <h1>Signal<span class="thin"> / token launch radar</span></h1>
+      <p class="tagline">Pre-token protocols, valued from the snapshot's own record: what a token would be worth if the protocol stayed as it is, and what farming it costs.</p>
+    </div>
+  </div>
+  <dl class="stamp" id="stamp"></dl>
+</header>
+
+<main>
+  <section class="kpis" id="kpis" aria-label="Headline measures"></section>
+
+  <section class="ledger" aria-label="Protocol accounting">
+    <div class="ledger-head">
+      <h2>Protocol accounting</h2>
+      <p>Every one of the snapshot's protocols sits in exactly one lane. The ranked lane is the board; the other two are set aside by rule, not by judgement.</p>
+    </div>
+    <div class="bar" id="accounting-bar" role="img"></div>
+    <div class="legend" id="accounting-legend"></div>
+  </section>
+
+  <section class="integrity" id="integrity" aria-label="Integrity checks"></section>
+
+  <section class="evidence" aria-label="Out-of-sample evidence">
+    <div class="evidence-head">
+      <h2>Out-of-sample evidence</h2>
+      <p>Two models, fitted on the protocols whose token already trades, then scored on rows they never saw. A term stays only if it lowers the miss in every test.</p>
+    </div>
+    <div class="evidence-grid">
+      <article>
+        <h3>Value if it launches <span class="unit">median |ln miss|</span></h3>
+        <table class="fit" id="value-table"></table>
+        <p class="fine" id="value-note"></p>
+      </article>
+      <article>
+        <h3>Token odds <span class="unit">Brier, lower is better</span></h3>
+        <table class="fit" id="odds-table"></table>
+        <p class="fine" id="odds-note"></p>
+      </article>
+      <article>
+        <h3>Is the printed band honest? <span class="unit">share of caps inside</span></h3>
+        <table class="fit" id="band-table"></table>
+        <p class="fine" id="band-note"></p>
+      </article>
+    </div>
+  </section>
+
+  <section class="controls" aria-label="Filters">
+    <label class="search">Search
+      <input id="q" type="search" placeholder="name or slug" autocomplete="off">
+    </label>
+    <label>Category
+      <select id="category"></select>
+    </label>
+    <label>Tier
+      <select id="tier">
+        <option value="">all sizes</option>
+        <option value="floor">floor and above</option>
+        <option value="early">below the floor</option>
+        <option value="large">$1B and above</option>
+      </select>
+    </label>
+    <label>Verdict at $1,000 / 7%
+      <select id="verdict">
+        <option value="">every verdict</option>
+        <option value="FARM">FARM only</option>
+        <option value="MARGINAL">MARGINAL only</option>
+        <option value="SKIP">SKIP only</option>
+      </select>
+    </label>
+    <label>Deposit
+      <select id="deposit"></select>
+    </label>
+    <label>Drop share
+      <select id="drop"></select>
+    </label>
+    <label class="check"><input id="watch" type="checkbox"> Watchlist only</label>
+    <button id="reset" type="button">Reset</button>
+  </section>
+
+  <div class="resultline">
+    <h2 id="board-title">The board</h2>
+    <p id="count" aria-live="polite"></p>
+  </div>
+
+  <div class="tablewrap">
+    <table id="board">
+      <thead>
+        <tr>
+          <th class="sortable" data-key="rank">#</th>
+          <th class="sortable" data-key="name">Protocol</th>
+          <th class="sortable" data-key="tvl_usd">TVL</th>
+          <th class="sortable" data-key="change_7d">7d</th>
+          <th class="sortable" data-key="days_listed">No-token age</th>
+          <th class="sortable" data-key="odds">Odds</th>
+          <th class="sortable" data-key="value_if_launch_usd">If it launches</th>
+          <th class="sortable" data-key="implied_value_usd">Implied value</th>
+          <th class="sortable" data-key="net">Verdict</th>
+          <th class="sortable" data-key="net_per_hour">Net / hour</th>
+        </tr>
+      </thead>
+      <tbody id="rows"></tbody>
+    </table>
+    <p class="empty" id="empty" hidden>No protocol matches these filters.</p>
+  </div>
+
+  <section class="notes" aria-label="Method in brief">
+    <h2>How a number is made</h2>
+    <div class="note-grid">
+      <div>
+        <h3>Value if it launches</h3>
+        <p id="note-value"></p>
+      </div>
+      <div>
+        <h3>Token odds</h3>
+        <p id="note-odds"></p>
+      </div>
+      <div>
+        <h3>Implied value and band</h3>
+        <p id="note-band"></p>
+      </div>
+      <div>
+        <h3>Farm verdict</h3>
+        <p id="note-farm"></p>
+      </div>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <span id="footer-left"></span>
+  <span id="footer-right">A snapshot is a record, not a promise: a protocol that records no token may still have one, and no row says a launch will happen.</span>
+</footer>
+
+<dialog id="detail" aria-labelledby="detail-title"></dialog>
+
+<script src="../data.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
